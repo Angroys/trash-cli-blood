@@ -1,0 +1,9 @@
+Package {
+    name: "trash"
+    version: "0.1.0"
+    entry: "trash.main"
+    toolchain: "0.0.23"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    // `renamex_np` moves without replacing. `chmod` is used only by the tests.
+    ffi: Ffi { symbols: ["renamex_np", "chmod"] }
+}
