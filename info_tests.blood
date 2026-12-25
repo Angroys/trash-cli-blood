@@ -1,0 +1,52 @@
+namespace trash.info
+
+test "encodes like the original" {
+    assert encode_path("/tmp/a b%~é\n\"+") == "/tmp/a%20b%25~%C3%A9%0A%22%2B"
+}
+
+test "decodes what it encodes" {
+    let all = std.bytes.Bytes.new()
+    for i in 1..128 { all.push_byte(i.to_u8()) }
+    all.push_str("é漢🦀")
+    let s = all.to_str() ?? ""
+    assert s.len() == 136
+    let got = parse(std.bytes.of_str("[Trash Info]\nPath=${encode_path(s)}\n"))
+    assert (got.path ?? "") == s
+    assert got.exact
+}
+
+test "stray percent signs stay" {
+    assert (parse(b"Path=/a%zz%4").path ?? "") == "/a%zz%4"
+    assert (parse(b"Path=/a%41").path ?? "") == "/aA"
+    assert (parse(b"Path=%").path ?? "") == "%"
+}
+
+test "unsafe paths are marked" {
+    let bad = parse(b"Path=/a%FF\n")
+    assert !bad.exact
+    assert bad.path.is_some()
+    assert !parse(b"Path=/a%00b\n").exact
+}
+
+test "first path and date win" {
+    let i = parse(b"[Trash Info]\nPath=/one\nPath=/two\nDeletionDate=2024-02-29T01:02:03\nDeletionDate=2020-01-01T00:00:00\n")
+    assert (i.path ?? "") == "/one"
+    assert i.shown == "2024-02-29 01:02:03"
+    assert (i.deleted ?? 0) == 1709168523
+}
+
+test "bad dates are unknown" {
+    for s in ["", "2024-02-30T00:00:00", "2024-01-01 00:00:00", "2024-01-01T24:00:00", "2024-01-01T00:00:0x", "2024-01-01T00:00:00Z", "2024-13-01T00:00:00"] {
+        assert parse_date(s).is_none()
+    }
+    let i = parse(b"DeletionDate=nonsense\nPath=/x")
+    assert i.deleted.is_none()
+    assert i.shown == UNKNOWN_DATE
+    assert parse(b"[Trash Info]\n").path.is_none()
+}
+
+test "formats an entry" {
+    let t = std.time.utc(std.time.Timestamp { ns: 1709168523_999000000 })
+    assert format("/a b", t) == "[Trash Info]\nPath=/a%20b\nDeletionDate=2024-02-29T01:02:03\n"
+    assert seconds(t) == 1709168523
+}

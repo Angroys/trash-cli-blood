@@ -1,0 +1,108 @@
+/// The `.trashinfo` format of the FreeDesktop.org trash specification 1.0.
+namespace trash.info
+
+pub const SUFFIX: str = ".trashinfo"
+pub const UNKNOWN_DATE: str = "????-??-?? ??:??:??"
+
+pub struct Info {
+    /// The decoded `Path=`. Bytes that are not UTF-8 show as U+FFFD, and `exact` is then false.
+    pub path: Option<str>
+    pub exact: bool
+    /// Local seconds since 1970, without a time zone, as the format stores them.
+    pub deleted: Option<i64>
+    /// `YYYY-MM-DD HH:MM:SS`, or question marks.
+    pub shown: str
+}
+
+/// Percent-encodes everything but letters, digits, `_.-~` and `/`, like the original.
+pub fn encode_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16)
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '/' || c == '_' || c == '.' || c == '-' || c == '~' { out.push_byte(c) }
+        else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c / 16).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c % 16).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes `%XX`; a stray `%` stays as it is.
+fn decode(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() && std.text.is_ascii_hexdigit(s[i + 1]) && std.text.is_ascii_hexdigit(s[i + 2]) {
+            out.push_byte((std.enc.hex_nibble(s[i + 1]) ?? 0) * 16 + (std.enc.hex_nibble(s[i + 2]) ?? 0))
+            i += 3
+        } else {
+            out.push_byte(s[i])
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn format(path: str, now: std.time.DateTime) -> str {
+    let when = std.time.DateTime { date: now.date, time: std.time.TimeOfDay { hour: now.time.hour, minute: now.time.minute, second: now.time.second, nano: std.time.Nano(0) } }
+    "[Trash Info]\nPath=${encode_path(path)}\nDeletionDate=$when\n"
+}
+
+pub fn seconds(t: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(t.date) * 86400 + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64()
+}
+
+fn two(s: str, at: u64) -> Option<u64> {
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    if !std.text.is_ascii_digit(a) || !std.text.is_ascii_digit(b) { return .None }
+    .Some((a - '0').to_u64() * 10 + (b - '0').to_u64())
+}
+
+/// Reads exactly `YYYY-MM-DDTHH:MM:SS`.
+pub fn parse_date(s: str) -> Option<i64> {
+    if s.len() != 19 || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' { return .None }
+    let .Some(h) = two(s, 11) else { return .None }
+    let .Some(m) = two(s, 14) else { return .None }
+    let .Some(sec) = two(s, 17) else { return .None }
+    if h > 23 || m > 59 || sec > 59 { return .None }
+    let day = try { std.time.parse_date(s[0..10].clone())? } catch { _ => return .None }
+    .Some(std.time.days_from_civil(day) * 86400 + (h * 3600 + m * 60 + sec).to_i64())
+}
+
+fn starts(b: [u8], at: u64, end: u64, key: str) -> bool {
+    if end - at < key.len() { return false }
+    for i in 0..key.len() { if b[at + i] != key.byte(i) { return false } }
+    true
+}
+
+pub fn parse(b: [u8]) -> Info {
+    let out = Info { path: .None, exact: true, deleted: .None, shown: UNKNOWN_DATE }
+    let dated = false
+    let at: u64 = 0
+    while at < b.len() {
+        let end = at
+        while end < b.len() && b[end] != '\n' { end += 1 }
+        if out.path.is_none() && starts(b, at, end, "Path=") {
+            let raw = decode(b[at + 5..end])
+            // A NUL can't be part of a path, so nothing may be restored to it.
+            let nul = false
+            for i in 0..raw.len() { if raw.view_of()[i] == 0 { nul = true } }
+            match (try raw.to_str()) {
+                .Ok(s) => { out.path = .Some(s); out.exact = !nul }
+                .Err(_) => { out.path = .Some(std.text.from_utf8_lossy(raw)); out.exact = false }
+            }
+        } else if !dated && starts(b, at, end, "DeletionDate=") {
+            dated = true
+            let text = std.text.from_utf8_lossy(b[at + 13..end])
+            if parse_date(text) is .Some(t) {
+                out.deleted = .Some(t)
+                out.shown = text.replace("T", " ")
+            }
+        }
+        at = end + 1
+    }
+    out
+}

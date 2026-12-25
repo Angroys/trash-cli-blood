@@ -1,0 +1,361 @@
+/// Command line of trash-cli-blood.
+namespace trash
+
+const USAGE: str = """
+Usage: trash-cli-blood COMMAND [OPTION]... [ARGUMENT]...
+
+  put FILE...      Move files and folders to the trash
+  list             List what is in the trash, oldest first
+  restore [PATH]   Choose entries from PATH (default: this folder) to put back
+  empty [DAYS]     Delete everything for good, or only what is older than DAYS days
+
+  --trash-dir DIR  Use this trash folder instead of the home one (every command)
+  -h, --help       Show this help
+  --version        Show the version
+
+put:      -i asks before each entry; -f ignores missing files; -v explains;
+          -d, -r and -R do nothing (for rm habits); -- ends the options
+list:     --files also shows where each entry is stored
+restore:  --sort date|path|none; --overwrite replaces existing files, never folders
+empty:    -i asks first (the default at a terminal); -f never asks;
+          --dry-run only shows what would go; -v names each file
+
+The home trash is $$XDG_DATA_HOME/Trash or ~/.local/share/Trash. The macOS Trash is never touched.
+"""
+
+const VERSION: str = "trash-cli-blood 0.1.0"
+const FAILED: u8 = 74
+const BAD_USAGE: u8 = 2
+
+struct BadUsage { why: str }
+
+struct Options {
+    words: Vec<str> = []
+    trash_dir: str = ""
+    sort: str = "date"
+    ask: bool = false
+    force: bool = false
+    verbose: bool = false
+    files: bool = false
+    overwrite: bool = false
+    dry_run: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+fn one_of(all: [str], s: str) -> bool {
+    for a in all { if a == s { return true } }
+    false
+}
+
+fn allowed(command: str, flag: str) -> bool {
+    match command {
+        "put" => one_of(["-i", "-f", "-v", "-d", "-r", "-R"], flag)
+        "list" => flag == "--files"
+        "restore" => flag == "--overwrite" || flag == "--sort"
+        "empty" => one_of(["-i", "-f", "-v", "--dry-run"], flag)
+        _ => false
+    }
+}
+
+fn long_to_short(flag: str) -> str {
+    match flag {
+        "--interactive" => "-i"
+        "--force" => "-f"
+        "--verbose" => "-v"
+        "--directory" => "-d"
+        "--recursive" => "-r"
+        _ => flag.clone()
+    }
+}
+
+/// Reads the words after the command. Unknown options are refused before anything is touched.
+fn parse_options(command: str, args: Vec<str>) -> Options needs { std.sys.Fs } fails { BadUsage } {
+    let o = Options {}
+    let plain = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain || a == "-" || !a.starts_with("-") { o.words.push(a); continue }
+        if a == "--" { plain = true; continue }
+        if command == "put" && (std.sys.Fs.exists(a) ?? false) {
+            fail BadUsage { why: "refusing to treat existing file $a as an option (use './$a' or a '--' separator)" }
+        }
+        if a == "-h" || a == "--help" { o.help = true; continue }
+        if a == "--version" { o.version = true; continue }
+        if a.starts_with("--") {
+            let eq = a.find("=") ?? a.len()
+            let name = a[0..eq].clone()
+            if name == "--trash-dir" || (name == "--sort" && command == "restore") {
+                let value = if eq < a.len() { a[eq + 1..a.len()].clone() } else if i < args.len() { i += 1; args[i - 1].clone() } else { "" }
+                if value.len() == 0 { fail BadUsage { why: "$name needs a value" } }
+                if name == "--trash-dir" { o.trash_dir = value }
+                else if one_of(["date", "path", "none"], value) { o.sort = value }
+                else { fail BadUsage { why: "--sort takes date, path or none" } }
+                continue
+            }
+            let f = long_to_short(a)
+            if !allowed(command, f) { fail BadUsage { why: "unknown option $a" } }
+            apply(mut o, f)
+            continue
+        }
+        // Grouped letters such as -rf.
+        for c in a[1..a.len()].chars() {
+            let f = "-${std.text.from_scalar(c)}"
+            if !allowed(command, f) { fail BadUsage { why: "unknown option $f" } }
+            apply(mut o, f)
+        }
+    }
+    o
+}
+
+fn apply(mut o: Options, flag: str) {
+    match flag {
+        "-i" => { o.ask = true; o.force = false }
+        "-f" => { o.force = true; o.ask = false }
+        "-v" => o.verbose = true
+        "--files" => o.files = true
+        "--overwrite" => o.overwrite = true
+        "--dry-run" => o.dry_run = true
+        _ => {}
+    }
+}
+
+/// Standard input, one line at a time.
+struct Lines { buf: std.bytes.Bytes, at: u64 }
+
+/// `None` at the end of the input.
+fn Lines.next(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
+    let scan = l.at
+    while true {
+        while scan < l.buf.len() {
+            if l.buf.view_of()[scan] == '\n' {
+                let line = std.text.from_utf8_lossy(l.buf.view_of()[l.at..scan])
+                l.at = scan + 1
+                return .Some(line)
+            }
+            scan += 1
+        }
+        if (std.sys.Stdio.read_in(mut l.buf) ?? 0) == 0 { break }
+    }
+    if l.at == l.buf.len() { return .None }
+    let rest = std.text.from_utf8_lossy(l.buf.view_of()[l.at..l.buf.len()])
+    l.at = l.buf.len()
+    .Some(rest)
+}
+
+fn yes(l: Option<str>) -> bool { let s = l ?? ""; s.starts_with("y") || s.starts_with("Y") }
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("trash-cli-blood: $s") }
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(s)? }
+
+/// Quotes a name for a terminal like GNU ls, so that control characters can't act on it.
+fn quoted(s: str) -> str {
+    let plain = s.len() > 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || "%+-./:=@_,".contains(std.text.from_scalar(if c < 128 { c.to_u32() } else { 32 }))) { plain = false }
+    }
+    if plain { return s.clone() }
+    let r = ""
+    let open = false
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) {
+            if open { r.push("'"); open = false }
+            let e = match c { 7 => "a", 8 => "b", 9 => "t", 10 => "n", 11 => "v", 12 => "f", 13 => "r", _ => "${c / 64}${c / 8 % 8}${c % 8}" }
+            r.push("$'\\$e'")
+            continue
+        }
+        if !open { r.push("'"); open = true }
+        r.push(if c == '\'' { "'\\''" } else { std.text.from_scalar(c) })
+    }
+    if open { r.push("'") }
+    r
+}
+
+fn shown_path(s: str, tty: bool) -> str { if tty { quoted(s) } else { s.clone() } }
+
+fn local_now() -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.time.local(t) ?? std.time.utc(t)
+}
+
+fn run_put(dir: Dir, o: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, Mover } fails { std.sys.IoError } {
+    let failed = false
+    let home = std.sys.Env.var("HOME") ?? ""
+    let input = Lines { buf: std.bytes.Bytes.new(), at: 0 }
+    for f in o.words {
+        let kind = describe(trimmed(f))
+        if forbidden(f) { say("cannot trash $kind '$f'"); failed = true; continue }
+        if kind == "non existent" {
+            if !o.force { say("cannot trash $kind '$f'"); failed = true }
+            continue
+        }
+        if o.ask {
+            out("trash-cli-blood: trash $kind '$f'? ")?
+            if !yes(input.next()) { continue }
+        }
+        try {
+            let name = put(dir, f, home, local_now())?
+            if o.verbose { say("'$f' trashed in ${dir.files}/$name") }
+        } catch { Refused { why } => { say("cannot trash $kind '$f': $why"); failed = true } }
+    }
+    if failed { FAILED } else { 0 }
+}
+
+fn warn(odd: Vec<str>) needs { std.sys.Stdio } { for w in odd { say(w) } }
+
+fn run_list(dir: Dir, o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let odd: Vec<str> = []
+    let tty = std.sys.Stdio.is_tty(1)
+    let text = std.bytes.Bytes.new()
+    for i in items(dir, mut odd)? {
+        text.push_str(i.shown)
+        text.push_byte(' ')
+        text.push_str(shown_path(i.path, tty))
+        if o.files {
+            text.push_str(" -> ")
+            text.push_str(shown_path("${dir.files}/${i.name}", tty))
+        }
+        text.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(text)?
+    warn(odd)
+    0
+}
+
+/// Reads `0,2-4` into positions below `count`, each once.
+fn choose(text: str, count: u64) -> Vec<u64> fails { BadUsage } {
+    let picked: Vec<u64> = []
+    for part in text.split(",") {
+        let dash = part.find("-") ?? part.len()
+        let first = position(part[0..dash].clone(), part, count)?
+        let last = if dash < part.len() { position(part[dash + 1..part.len()].clone(), part, count)? } else { first }
+        if last < first { fail BadUsage { why: "not a range: $part" } }
+        for n in first..=last { if !picked.contains(n) { picked.push(n) } }
+    }
+    picked
+}
+
+fn position(s: str, part: str, count: u64) -> u64 fails { BadUsage } {
+    let n = try { std.num.parse_u64(s.trim())? } catch { _ => fail BadUsage { why: "not an index: $part" } }
+    if n >= count { fail BadUsage { why: "out of range 0..${count - 1}: $n" } }
+    n
+}
+
+fn run_restore(dir: Dir, o: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Mover } fails { std.sys.IoError, Refused } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let given = if o.words.len() > 0 { o.words[0].clone() } else { "" }
+    let from = std.path.normalize(if given.starts_with("/") { given } else { "$cwd/$given" })
+    // Stored paths have their links resolved, so /tmp must also find /private/tmp on a Mac.
+    let canon = real(from)
+    let odd: Vec<str> = []
+    let found: Vec<Item> = []
+    for i in items(dir, mut odd)? {
+        let p = std.path.normalize(i.path)
+        if from == "/" || p == from || p == canon || p.starts_with("$from/") || p.starts_with("$canon/") { found.push(i.clone()) }
+    }
+    warn(odd)
+    if found.is_empty() { out("No files trashed from current dir ('$from')\n")?; return 0 }
+    if o.sort == "path" { found.sort_by { a, b => let p = a.path.cmp(b.path); if p is .Equal { a.shown.cmp(b.shown) } else { p } } }
+    let tty = std.sys.Stdio.is_tty(1)
+    let text = std.bytes.Bytes.new()
+    for n in 0..found.len() {
+        for w in [1000u64, 100, 10] { if n < w { text.push_byte(' ') } }
+        text.push_u64(n)
+        text.push_str(" ${found[n].shown} ${shown_path(found[n].path, tty)}\n")
+    }
+    text.push_str("What file to restore [0..${found.len() - 1}]: ")
+    std.sys.Stdio.write_out(text)?
+    let input = Lines { buf: std.bytes.Bytes.new(), at: 0 }
+    let .Some(answer) = input.next() else { out("\n")?; return 1 }
+    if answer.trim() == "" { out("No files were restored\n")?; return 0 }
+    // The whole answer is checked before the first file moves.
+    let picked = try { choose(answer, found.len())? } catch { BadUsage { why } => { say("Invalid entry: $why"); return 1 } }
+    let failed = false
+    for n in picked {
+        try { restore(dir, found[n], std.sys.Env.var("HOME") ?? "", o.overwrite)? } catch {
+            Refused { why } => { say("cannot restore '${found[n].path}': $why"); failed = true }
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+/// Now in local time, or `TRASH_DATE` as in the original.
+fn empty_now() -> i64 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if std.sys.Env.var("TRASH_DATE") is .Some(s) {
+        if info.parse_date(s) is .Some(t) { return t }
+        say("invalid TRASH_DATE: $s")
+    }
+    info.seconds(local_now())
+}
+
+fn run_empty(dir: Dir, o: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Refused } {
+    let before: Option<i64> = .None
+    if o.words.len() > 0 {
+        let days = try { std.num.parse_u64(o.words[0])? } catch { _ => { say("DAYS must be a whole number, not '${o.words[0]}'"); return BAD_USAGE } }
+        before = .Some(empty_now() - std.num.min(days, 10_000_000).to_i64() * 86400)
+    }
+    if (o.ask || std.sys.Stdio.is_tty(0)) && !o.force && !o.dry_run {
+        out("Would empty the following trash directories:\n    - ${dir.root}\nProceed? (y/N) ")?
+        let input = Lines { buf: std.bytes.Bytes.new(), at: 0 }
+        if !yes(input.next()) { return 0 }
+    }
+    let odd: Vec<str> = []
+    let failed = false
+    for d in doomed(dir, before, mut odd)? {
+        if o.dry_run || o.verbose {
+            let verb = if o.dry_run { "would remove" } else { "removing" }
+            out("$verb ${dir.files}/${d.name}\n")?
+            if d.noted { out("$verb ${dir.info}/${d.name}${info.SUFFIX}\n")? }
+        }
+        if o.dry_run { continue }
+        try { erase(dir, d)? } catch { Refused { why } => { say(why); failed = true } }
+    }
+    warn(odd)
+    if failed { FAILED } else { 0 }
+}
+
+/// Runs one command and returns the exit status.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, Mover } {
+    try {
+        if args.is_empty() { std.sys.Stdio.eprintln(USAGE); return BAD_USAGE }
+        let command = args[0].clone()
+        if command == "-h" || command == "--help" || command == "help" { out(USAGE)?; return 0 }
+        if command == "--version" { out("$VERSION\n")?; return 0 }
+        if !one_of(["put", "list", "restore", "empty"], command) { fail BadUsage { why: "unknown command $command" } }
+        let o = parse_options(command, args.slice(1, args.len()))?
+        if o.help { out(USAGE)?; return 0 }
+        if o.version { out("$VERSION\n")?; return 0 }
+        let most: u64 = if command == "list" { 0 } else if command == "put" { std.u64.MAX } else { 1 }
+        if o.words.len() > most { fail BadUsage { why: "too many arguments" } }
+        if command == "put" && o.words.is_empty() { fail BadUsage { why: "Please specify the files to trash." } }
+        let dir = locate(o.trash_dir)?
+        match command {
+            "put" => run_put(dir, o)?
+            "list" => run_list(dir, o)?
+            "restore" => run_restore(dir, o)?
+            _ => run_empty(dir, o)?
+        }
+    } catch {
+        BadUsage { why } => { say("$why (see trash-cli-blood --help)"); BAD_USAGE }
+        Refused { why } => { say(why); FAILED }
+        std.sys.IoError { kind, path: _ } => { if !(kind is .BrokenPipe) { say(kind.message()) }; FAILED }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Mover } {
+        let args: Vec<str> = []
+        for raw in std.os.args_bytes() {
+            // Decoding loosely could name a different file.
+            match (try raw.to_str()) {
+                .Ok(s) => args.push(s)
+                .Err(_) => { say("an argument is not valid UTF-8; nothing was done"); return BAD_USAGE }
+            }
+        }
+        run(args)
+    }
+}

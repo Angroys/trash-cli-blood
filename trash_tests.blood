@@ -1,0 +1,483 @@
+/// These tests move and delete real files, so they run only inside a throwaway folder:
+/// HOME, XDG_DATA_HOME and TMPDIR must be inside $TRASH_CLI_BLOOD_TEST_ROOT, which must hold a file called
+/// `trash-cli-blood-test-root`. Anything else stops the test before it touches a file. See README.md.
+namespace trash
+
+const MARK: str = "trash-cli-blood-test-root"
+
+/// The folder all tests stay in. Traps unless the real environment points into it.
+priv fn sandbox() -> str needs { std.sys.Fs, std.sys.Env } {
+    let given = std.sys.Env.var("TRASH_CLI_BLOOD_TEST_ROOT") ?? ""
+    assert given.starts_with("/")
+    let root = std.sys.Fs.resolve(given) ?? ""
+    assert root.len() > 1
+    assert std.sys.Fs.exists("$root/$MARK") ?? false
+    for name in ["HOME", "XDG_DATA_HOME", "TMPDIR"] {
+        let v = std.sys.Env.var(name) ?? ""
+        assert v.starts_with("/")
+        assert real(v).starts_with("$root/")
+    }
+    root
+}
+
+/// A fresh folder with `home`, `data` and `work` in it. The test runner deletes it afterwards.
+priv fn fresh() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let _ = sandbox()
+    let box = std.r#test.TempDir.with_prefix("trash")?.keep()
+    for d in ["home", "data", "work"] { std.sys.Fs.make_dir_all("$box/$d")? }
+    box
+}
+
+struct Got { code: u8, out: str, err: str }
+
+priv fn go(box: str, args: Vec<str>, input: str) -> Got needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, Mover } { go_at(box, args, input, "", false) }
+
+priv fn go_at(box: str, args: Vec<str>, input: str, date: str, tty: bool) -> Got needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, Mover } {
+    assert box.starts_with("${sandbox()}/")
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "$box/home")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "$box/data")
+        if date.len() > 0 { std.sys.Env.Test.set("TRASH_DATE", date) }
+        std.sys.Stdio.Capture.feed_text(input)
+        std.sys.Stdio.Capture.set_tty(tty)
+        let code = run(args)
+        Got { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" }
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } {
+    let done = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    assert done.is_ok()
+}
+priv fn has(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).is_ok() }
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<none>" }
+priv fn count(path: str) -> u64 needs { std.sys.Fs } { if has(path) { (std.sys.Fs.list(path) ?? []).len() } else { 0 } }
+/// Writes a trash entry by hand.
+priv fn plant(box: str, name: str, path: str, date: str) needs { std.sys.Fs } {
+    for sub in ["files", "info"] {
+        let made = try std.sys.Fs.make_dir_all("$box/data/Trash/$sub")
+        assert made.is_ok()
+    }
+    write("$box/data/Trash/files/$name", "planted $name")
+    write("$box/data/Trash/info/$name.trashinfo", "[Trash Info]\nPath=$path\nDeletionDate=$date\n")
+}
+
+test "put, list and restore a file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        write("$b/work/a.txt", "hello")
+        let p = go(b, ["put", "$b/work/a.txt"], "")
+        assert p.code == 0
+        assert p.out == "" && p.err == ""
+        assert !has("$b/work/a.txt")
+        assert read("$b/data/Trash/files/a.txt") == "hello"
+        assert read("$b/data/Trash/info/a.txt.trashinfo").starts_with("[Trash Info]\nPath=$b/work/a.txt\nDeletionDate=2")
+        assert std.sys.Fs.stat("$b/data/Trash")?.mode % 512 == 448
+        assert std.sys.Fs.stat("$b/data/Trash/info/a.txt.trashinfo")?.mode % 512 == 384
+        assert go(b, ["list"], "").out.ends_with(" $b/work/a.txt\n")
+        let r = go(b, ["restore", "$b/work"], "0\n")
+        assert r.code == 0
+        assert read("$b/work/a.txt") == "hello"
+        assert count("$b/data/Trash/files") == 0
+        assert count("$b/data/Trash/info") == 0
+    }
+}
+
+test "folders move whole" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        std.sys.Fs.make_dir_all("$b/work/d/e/f")?
+        write("$b/work/d/e/f/x", "deep")
+        std.sys.Fs.symlink("nowhere", "$b/work/d/link")?
+        assert go(b, ["put", "-rf", "$b/work/d///"], "").code == 0
+        assert !has("$b/work/d")
+        assert read("$b/data/Trash/files/d/e/f/x") == "deep"
+        // The missing parent folder comes back too.
+        std.sys.Fs.remove("$b/work")?
+        assert go(b, ["restore", "/"], "0").code == 0
+        assert read("$b/work/d/e/f/x") == "deep"
+        assert has("$b/work/d/link")
+    }
+}
+
+test "equal names get their own entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        for i in 0..104 {
+            write("$b/work/same", "v$i")
+            assert go(b, ["put", "$b/work/same"], "").code == 0
+        }
+        assert count("$b/data/Trash/files") == 104
+        assert count("$b/data/Trash/info") == 104
+        assert read("$b/data/Trash/files/same") == "v0"
+        assert read("$b/data/Trash/files/same_1") == "v1"
+        assert read("$b/data/Trash/files/same_99") == "v99"
+    }
+}
+
+test "names left behind by others are never reused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        plant(b, "x", "/old/x", "2020-01-01T00:00:00")
+        std.sys.Fs.remove("$b/data/Trash/info/x.trashinfo")?
+        write("$b/data/Trash/info/x_1.trashinfo", "[Trash Info]\nPath=/older\n")
+        std.sys.Fs.symlink("nowhere", "$b/data/Trash/files/x_2")?
+        write("$b/work/x", "new")
+        assert go(b, ["put", "$b/work/x"], "").code == 0
+        assert read("$b/data/Trash/files/x") == "planted x"
+        assert read("$b/data/Trash/info/x_1.trashinfo") == "[Trash Info]\nPath=/older\n"
+        assert read("$b/data/Trash/files/x_3") == "new"
+        assert !has("$b/data/Trash/info/x.trashinfo")
+        assert !has("$b/data/Trash/info/x_2.trashinfo")
+    }
+}
+
+test "odd names survive the round trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        let odd: Vec<str> = [" lead and trail ", "new\nline", "tab\tq'\"\\", "%41%", "-rf", "é漢🦀", "*?[a]$$(x)`", ".hidden", "...", "a.trashinfo", "\x01\x1b[31m", "#;&|<>=+"]
+        let args: Vec<str> = ["put"]
+        for n in odd { write("$b/work/$n", n); args.push("$b/work/$n") }
+        assert go(b, args, "").code == 0
+        assert count("$b/work") == 0
+        assert count("$b/data/Trash/info") == odd.len()
+        let r = go(b, ["restore", "$b/work", "--sort=path"], "0-${odd.len() - 1}\n")
+        assert r.err == ""
+        assert r.code == 0
+        for n in odd { assert read("$b/work/$n") == n }
+        assert count("$b/data/Trash/info") == 0
+    }
+}
+
+test "long names are shortened only in the trash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        for name in [std.text.repeat("a", 255), std.text.repeat("é", 120), std.text.repeat("🦀", 60)] {
+            for i in 0..3 {
+                write("$b/work/$name", "long $i")
+                let p = go(b, ["put", "$b/work/$name"], "")
+                assert p.err == ""
+                assert !has("$b/work/$name")
+            }
+            assert go(b, ["restore", "$b/work/$name"], "2").code == 0
+            assert read("$b/work/$name").starts_with("long ")
+            std.sys.Fs.remove("$b/work/$name")?
+        }
+        assert count("$b/data/Trash/files") == 6
+        assert count("$b/data/Trash/info") == 6
+    }
+}
+
+test "a link is trashed, not its target" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        std.sys.Fs.make_dir_all("$b/work/target")?
+        write("$b/work/target/keep", "k")
+        std.sys.Fs.symlink("$b/work/target", "$b/work/link")?
+        std.sys.Fs.symlink("$b/work/gone", "$b/work/dangling")?
+        assert go(b, ["put", "$b/work/link/", "$b/work/dangling"], "").code == 0
+        assert !has("$b/work/link") && !has("$b/work/dangling")
+        assert read("$b/work/target/keep") == "k"
+        assert std.sys.Fs.stat("$b/data/Trash/files/link")?.kind is .Symlink
+        // Emptying must not follow it either.
+        assert go(b, ["empty", "-f"], "").code == 0
+        assert read("$b/work/target/keep") == "k"
+        assert count("$b/data/Trash/files") == 0
+    }
+}
+
+test "dangerous targets are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        write("$b/work/keep", "k")
+        std.sys.Fs.make_dir_all("$b/work/sub")?
+        for bad in ["/", "//", "///", ".", "..", "./", "../", "", "$b/work/.", "$b/work/..", "$b/work/sub/../", "$b/work/sub/.//"] {
+            let p = go(b, ["put", "-f", "--", bad.clone()], "")
+            assert p.code == 74
+            assert p.err.contains("cannot trash")
+        }
+        assert !has("$b/data/Trash")
+        // The trash, what holds it, what it holds, and the home folder.
+        plant(b, "old", "/old", "2020-01-01T00:00:00")
+        for bad in [b.clone(), "$b/data", "$b/data/Trash", "$b/data/Trash/files", "$b/data/Trash/info", "$b/data/Trash/INFO", "$b/data/Trash/files/old", "$b/home"] {
+            let p = go(b, ["put", bad.clone()], "")
+            assert p.code == 74
+        }
+        assert read("$b/data/Trash/files/old") == "planted old"
+        assert read("$b/work/keep") == "k"
+        assert count("$b/data/Trash/files") == 1
+        assert count("$b/data/Trash/info") == 1
+    }
+}
+
+test "the macOS Trash is left alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        std.sys.Fs.make_dir_all("$b/home${"/"}.Trash/files")?
+        write("$b/home${"/"}.Trash/mine", "m")
+        write("$b/work/a", "a")
+        std.sys.Fs.symlink("$b/home${"/"}.Trash", "$b/work/alias")?
+        for dir in ["$b/home${"/"}.Trash", "$b/home${"/"}.Trash/sub", "$b/home${"/"}.TRASH", "$b/work/alias", "$b/work/alias/new"] {
+            let tries: Vec<Vec<str>> = [["put", "--trash-dir", dir.clone(), "$b/work/a"], ["empty", "-f", "--trash-dir", dir.clone()], ["list", "--trash-dir", dir.clone()], ["restore", "--trash-dir", dir.clone()]]
+            for args in tries {
+                let g = go(b, args, "0\n")
+                assert g.code == 74
+                assert g.err.contains("macOS Trash")
+            }
+        }
+        assert go(b, ["put", "$b/home${"/"}.Trash"], "").code == 74
+        assert go(b, ["put", "$b/home${"/"}.Trash/mine"], "").code == 74
+        plant(b, "p", "$b/home${"/"}.Trash/p", "2020-01-01T00:00:00")
+        assert go(b, ["restore", "/"], "0").code == 1
+        assert has("$b/data/Trash/files/p")
+        assert read("$b/work/a") == "a"
+        assert count("$b/home${"/"}.Trash") == 2
+    }
+}
+
+test "missing files, and options that look like files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        write("$b/work/a", "a")
+        let p = go(b, ["put", "$b/work/none", "$b/work/a"], "")
+        assert p.code == 74
+        assert p.err == "trash-cli-blood: cannot trash non existent '$b/work/none'\n"
+        assert !has("$b/work/a")
+        assert go(b, ["put", "-f", "$b/work/none"], "").code == 0
+        write("$b/work/a", "a")
+        assert go(b, ["put", "$b/work/a", "--bogus"], "").code == 2
+        assert go(b, ["empty", "-x"], "").code == 2
+        assert go(b, ["empty", "-1"], "").code == 2
+        assert go(b, ["empty", "1", "2"], "").code == 2
+        assert go(b, ["empty", "soon"], "").code == 2
+        assert go(b, ["put"], "").code == 2
+        assert go(b, ["purge"], "").code == 2
+        assert go(b, [], "").code == 2
+        assert go(b, ["--help"], "").code == 0
+        assert read("$b/work/a") == "a"
+        assert count("$b/data/Trash/files") == 1
+    }
+}
+
+test "put -i asks for each entry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        for n in ["a", "b", "c", "d"] { write("$b/work/$n", n) }
+        let p = go(b, ["put", "-i", "$b/work/a", "$b/work/b", "$b/work/c", "$b/work/d"], "y\nn\nYes\n")
+        assert p.code == 0
+        assert p.out.starts_with("trash-cli-blood: trash regular file '$b/work/a'? ")
+        assert !has("$b/work/a") && has("$b/work/b") && !has("$b/work/c") && has("$b/work/d")
+    }
+}
+
+test "restore never overwrites unless told to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        write("$b/work/a", "old")
+        assert go(b, ["put", "$b/work/a"], "").code == 0
+        write("$b/work/a", "new")
+        let r = go(b, ["restore", "$b/work"], "0")
+        assert r.code == 1
+        assert r.err.contains("Refusing to overwrite existing file \"a\".")
+        assert read("$b/work/a") == "new"
+        assert read("$b/data/Trash/files/a") == "old"
+        assert count("$b/data/Trash/info") == 1
+        assert go(b, ["restore", "--overwrite", "$b/work"], "0").code == 0
+        assert read("$b/work/a") == "old"
+        // Never onto a folder, and a dangling link counts as existing.
+        assert go(b, ["put", "$b/work/a"], "").code == 0
+        std.sys.Fs.make_dir_all("$b/work/a")?
+        assert go(b, ["restore", "--overwrite", "$b/work"], "0").code == 1
+        std.sys.Fs.remove("$b/work/a")?
+        std.sys.Fs.symlink("nowhere", "$b/work/a")?
+        assert go(b, ["restore", "$b/work"], "0").code == 1
+        assert std.sys.Fs.stat("$b/work/a")?.kind is .Symlink
+        assert read("$b/data/Trash/files/a") == "old"
+    }
+}
+
+test "a bad answer restores nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        for n in ["a", "b", "c"] { plant(b, n, "$b/work/$n", "2024-01-0${if n == "a" { "3" } else if n == "b" { "2" } else { "1" }}T00:00:00") }
+        for bad in ["3", "0,3", "x", "0-", "-1", "2-1", "0,,1", "0-9", "99999999999999999999"] {
+            let r = go(b, ["restore", "$b/work"], "$bad\n")
+            assert r.code == 1
+            assert r.err.contains("Invalid entry")
+        }
+        assert go(b, ["restore", "$b/work"], "").code == 1
+        assert go(b, ["restore", "$b/work"], "\n").out.ends_with("No files were restored\n")
+        assert count("$b/work") == 0
+        // Oldest first: c, b, a.
+        let r = go(b, ["restore", "$b/work"], "0-1, 0\n")
+        assert r.out.starts_with("   0 2024-01-01 00:00:00 $b/work/c\n   1 2024-01-02 00:00:00 $b/work/b\n   2 ")
+        assert r.code == 0
+        assert has("$b/work/c") && has("$b/work/b") && !has("$b/work/a")
+    }
+}
+
+test "restore shows only entries below the path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        plant(b, "1", "$b/work/ab/x", "2024-01-01T00:00:00")
+        plant(b, "2", "$b/work/a/x", "2024-01-02T00:00:00")
+        plant(b, "3", "$b/work/a", "2024-01-03T00:00:00")
+        let r = go(b, ["restore", "$b/work/a"], "\n")
+        assert !r.out.contains("/ab/x")
+        assert r.out.contains("[0..1]")
+        assert go(b, ["restore", "$b/none"], "").out == "No files trashed from current dir ('$b/none')\n"
+    }
+}
+
+test "damaged entries are reported and kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        plant(b, "ok", "$b/work/ok", "2024-01-01T00:00:00")
+        write("$b/data/Trash/info/nopath.trashinfo", "[Trash Info]\n")
+        write("$b/data/Trash/info/README", "x")
+        plant(b, "raw", "$b/work/%FF", "2024-01-02T00:00:00")
+        plant(b, "nul", "$b/work/a%00b", "2024-01-03T00:00:00")
+        plant(b, "nodate", "$b/work/nodate", "never")
+        let l = go(b, ["list"], "")
+        assert l.out.starts_with("????-??-?? ??:??:?? $b/work/nodate\n2024-01-01 00:00:00 $b/work/ok\n")
+        assert l.err.contains("nopath.trashinfo: Unable to parse Path.")
+        assert l.err.contains("README")
+        let r = go(b, ["restore", "/"], "2,3")
+        assert r.code == 1
+        assert r.err.contains("not valid UTF-8")
+        assert count("$b/work") == 0
+        // An entry whose file is gone keeps its note.
+        std.sys.Fs.remove("$b/data/Trash/files/ok")?
+        assert go(b, ["restore", "$b/work/ok"], "0").code == 1
+        assert has("$b/data/Trash/info/ok.trashinfo")
+    }
+}
+
+test "empty by age" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        plant(b, "old", "/old", "2024-01-01T00:00:00")
+        plant(b, "edge", "/edge", "2024-01-08T12:00:00")
+        plant(b, "new", "/new", "2024-01-09T00:00:00")
+        plant(b, "nodate", "/nodate", "never")
+        write("$b/data/Trash/files/orphan", "o")
+        let now = "2024-01-15T12:00:00"
+        let dry = go_at(b, ["empty", "7", "--dry-run"], "", now, false)
+        assert dry.out == "would remove $b/data/Trash/files/old\nwould remove $b/data/Trash/info/old.trashinfo\n"
+        assert count("$b/data/Trash/files") == 5
+        assert go_at(b, ["empty", "7"], "", now, false).code == 0
+        assert !has("$b/data/Trash/files/old") && !has("$b/data/Trash/info/old.trashinfo")
+        assert count("$b/data/Trash/files") == 4
+        assert go_at(b, ["empty", "99999999999999999"], "", now, false).code == 0
+        assert count("$b/data/Trash/files") == 4
+        assert go(b, ["empty", "0"], "").code == 0
+        assert has("$b/data/Trash/files/nodate") && has("$b/data/Trash/files/orphan")
+        assert go(b, ["empty"], "").code == 0
+        assert count("$b/data/Trash/files") == 0
+        assert count("$b/data/Trash/info") == 0
+    }
+}
+
+test "empty asks at a terminal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        plant(b, "a", "/a", "2024-01-01T00:00:00")
+        for no in ["", "\n", "n\n", " y\n"] { assert go_at(b, ["empty"], no, "", true).code == 0 }
+        assert go(b, ["empty", "-i"], "no").out.contains("    - $b/data/Trash\nProceed? (y/N) ")
+        assert has("$b/data/Trash/files/a")
+        assert go_at(b, ["empty"], "y\n", "", true).code == 0
+        assert !has("$b/data/Trash/files/a")
+    }
+}
+
+test "empty stays inside the trash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        plant(b, "a", "/a", "2024-01-01T00:00:00")
+        write("$b/data/keep", "k")
+        // Without their suffix these would name `files/`, `files/.` and `files/..`.
+        for n in ["", ".", ".."] { write("$b/data/Trash/info/$n.trashinfo", "[Trash Info]\nPath=/x\nDeletionDate=2000-01-01T00:00:00\n") }
+        let e = go(b, ["empty", "1"], "")
+        assert e.err.contains("unsafe name")
+        assert has("$b/data/Trash/files") && has("$b/data/Trash/info")
+        assert read("$b/data/keep") == "k"
+        assert !has("$b/data/Trash/files/a")
+        // Linked subfolders could lead anywhere.
+        std.sys.Fs.remove_tree("$b/data/Trash/files")?
+        std.sys.Fs.symlink("$b/work", "$b/data/Trash/files")?
+        write("$b/work/precious", "p")
+        let tries: Vec<Vec<str>> = [["empty", "-f"], ["put", "$b/work/precious"], ["restore", "/"]]
+        for args in tries { assert go(b, args, "0").code == 74 }
+        assert read("$b/work/precious") == "p"
+    }
+}
+
+test "an entry that cannot be deleted keeps its note" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover, Modes } {
+        let b = fresh()?
+        std.sys.Fs.make_dir_all("$b/data/Trash/files/d/locked")?
+        std.sys.Fs.make_dir_all("$b/data/Trash/info")?
+        write("$b/data/Trash/files/d/locked/x", "x")
+        write("$b/data/Trash/info/d.trashinfo", "[Trash Info]\nPath=/d\nDeletionDate=2000-01-01T00:00:00\n")
+        mode("$b/data/Trash/files/d/locked", 320)?
+        let e = go(b, ["empty", "-f"], "")
+        mode("$b/data/Trash/files/d/locked", 448)?
+        assert e.code == 74
+        assert e.err.contains("cannot remove")
+        assert has("$b/data/Trash/info/d.trashinfo")
+    }
+}
+
+test "a failed move leaves the file and no note" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover, Modes } {
+        let b = fresh()?
+        write("$b/work/a", "a")
+        mode("$b/work", 320)?
+        let p = go(b, ["put", "$b/work/a"], "")
+        mode("$b/work", 448)?
+        assert p.code == 74
+        assert p.err.contains("Permission denied")
+        assert read("$b/work/a") == "a"
+        assert count("$b/data/Trash/files") == 0
+        assert count("$b/data/Trash/info") == 0
+    }
+}
+
+test "another trash folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, Mover } {
+        let b = fresh()?
+        write("$b/work/a", "a")
+        assert go(b, ["put", "--trash-dir=$b/other/bin", "-v", "$b/work/a"], "").err == "trash-cli-blood: '$b/work/a' trashed in $b/other/bin/files/a\n"
+        assert !has("$b/data/Trash")
+        assert go(b, ["list", "--files", "--trash-dir", "$b/other/bin"], "").out.ends_with(" $b/work/a -> $b/other/bin/files/a\n")
+        assert go(b, ["restore", "--trash-dir", "$b/other/bin", "$b"], "0").code == 0
+        assert read("$b/work/a") == "a"
+    }
+}
+
+test "control characters are quoted at a terminal" {
+    assert quoted("/a/b.c") == "/a/b.c"
+    assert quoted("") == ""
+    assert quoted("a b") == "'a b'"
+    assert quoted("it's") == "'it'\\''s'"
+    assert quoted("a\n\x1b[1mé") == "'a'$$'\\n'$$'\\033''[1mé'"
+}
+
+extern service Modes { fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod" }
+priv fn mode(path: str, bits: u32) needs { Modes } fails { std.os.Errno, std.Malformed } { provide { std.mem.Arena } { let _ = Modes.chmod(std.ffi.CStr.from_str(path)?, bits)? } }
+
+test "the move itself refuses to replace anything" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Mover } {
+        let b = fresh()?
+        write("$b/work/a", "a")
+        write("$b/work/b", "b")
+        std.sys.Fs.make_dir_all("$b/work/empty")?
+        std.sys.Fs.make_dir_all("$b/work/dir")?
+        assert move_new("$b/work/a", "$b/work/b") is .Taken
+        assert move_new("$b/work/dir", "$b/work/empty") is .Taken
+        assert read("$b/work/a") == "a" && read("$b/work/b") == "b"
+        assert move_new("$b/work/none", "$b/work/c") is .Failed
+        assert move_new("$b/work/a", "$b/work/c") is .Yes
+        assert read("$b/work/c") == "a" && !has("$b/work/a")
+    }
+}
